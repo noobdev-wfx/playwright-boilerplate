@@ -2,8 +2,8 @@ name: Scheduled Coupa Whatfix tests
 
 on:
   schedule:
-    # 3rd of every month at 10:00 AM IST (04:30 UTC). GitHub cron is always UTC.
-    - cron: "30 4 3 * *"
+    # 7th of every month at 9:00 AM IST (03:30 UTC). GitHub cron is always UTC.
+    - cron: "30 3 7 * *"
   workflow_dispatch: # lets you run it by hand from the Actions tab
 
 permissions:
