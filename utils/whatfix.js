@@ -227,16 +227,66 @@ async function findStepTooltip(page, requireCounter) {
 
 const stepKey = (step) => (step ? `${step.title}|${step.progress?.current ?? ""}` : null);
 
+const START_BUTTON = /^\s*(guide me|get started|start|start flow|let'?s go|let'?s start|show me|begin)\s*$/i;
+
+// A flow's intro popup ("Create supplier record ... Skip / Guide Me") waits
+// for its start button before the first step shows. The popup can be in any
+// Whatfix iframe, so check every child frame plus Whatfix markup on the page.
+async function clickStartButton(page) {
+  const scopes = [
+    ...page.frames().filter((f) => f !== page.mainFrame()),
+    page.locator('[id*="wfx" i], [class*="wfx" i], [data-wfx-element]'),
+  ];
+  for (const scope of scopes) {
+    for (const btn of [scope.getByRole("button", { name: START_BUTTON }), scope.getByText(START_BUTTON)]) {
+      const first = btn.first();
+      if (await first.isVisible().catch(() => false)) {
+        const text = (await first.innerText().catch(() => "")).trim();
+        await first.click({ timeout: 5000 }).catch(() => first.click({ force: true, timeout: 5000 }));
+        return text || "start";
+      }
+    }
+  }
+  return null;
+}
+
+// Automated flows run steps by themselves and show a "Flow In Progress /
+// Executing Step 2 of 5" banner instead of tooltips. Returns its text, or "".
+async function automationBanner(page) {
+  const banner = page.getByText(/flow in progress|executing step|input required on step|flow (completed|failed)/i).first();
+  if (!(await banner.isVisible().catch(() => false))) return "";
+  const container = banner.locator("xpath=ancestor::*[3]");
+  return ((await container.innerText().catch(() => "")) || (await banner.innerText().catch(() => ""))).replace(/\s+/g, " ").trim();
+}
+
 // Waits for the next step tooltip. Returns null if none shows up, or if a
 // Whatfix popup appears after the last step (the end-of-flow message). A popup
 // that shows up mid-flow (e.g. a page popup) is closed so the flow can go on.
-async function waitForStep(page, lastProgress, timeout, log) {
+// While an automated flow is running, keeps waiting (up to 3 minutes) and
+// records what its banner said in state.
+async function waitForStep(page, lastProgress, timeout, log, state = {}) {
   const requireCounter = !!lastProgress;
   const atLastStep = lastProgress && lastProgress.current >= lastProgress.total;
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
+  let deadline = Date.now() + timeout;
+  const hardStop = Date.now() + 180000;
+  while (Date.now() < deadline) {
     const step = await findStepTooltip(page, requireCounter);
     if (step) return step;
+    const banner = await automationBanner(page);
+    if (banner) {
+      if (!state.automation) log("INFO", `Automated flow running: "${banner.slice(0, 150)}"`);
+      state.automation = true;
+      state.banner = banner;
+      deadline = Math.min(Date.now() + timeout, hardStop);
+    }
+    if (!requireCounter && !state.started) {
+      const clicked = await clickStartButton(page);
+      if (clicked) {
+        log("PASSED", `Started the flow by clicking "${clicked}" on its intro popup.`);
+        state.started = true;
+        deadline = Date.now() + timeout;
+      }
+    }
     const popups = requireCounter ? await visiblePopups(page) : [];
     if (popups.length && atLastStep) return null;
     for (const popup of popups) {
@@ -328,6 +378,24 @@ async function clickNext(page, requireCounter) {
   throw lastErr || new Error("The Next button was not found on the step tooltip.");
 }
 
+// A step action can return STOP_FLOW to end the flow there as a pass, or
+// USE_NEXT to have the runner press the tooltip's Next button instead.
+export const STOP_FLOW = Symbol("stop flow");
+export const USE_NEXT = Symbol("use next");
+
+// Words that mean a click would commit something in Coupa
+const COMMIT_WORDS =
+  /\b(submit|approve|reject|delete|remove|send|pay|place order|checkout|check out|withdraw|confirm|finali[sz]e|close (the )?(report|order|request))\b/i;
+
+// Ends a flow before a step that would commit something in Coupa (submit,
+// approve, delete, pay...), so a generic run never changes real records.
+// Put it before clickQuotedButton in stepActions.
+export const stopBeforeCommit = {
+  title: new RegExp(`^\\s*(click|press|select|tap)\\b.*${COMMIT_WORDS.source}`, "i"),
+  description: (stepTitle) => `stopped before "${stepTitle}" so the test does not change records in Coupa`,
+  run: async () => STOP_FLOW,
+};
+
 /**
  * Walks a Whatfix flow until no more step tooltips appear.
  * stepActions: [{ title: /regex/, description, run: async (page, stepTitle) => {} }]
@@ -341,11 +409,28 @@ export async function runFlow(
 ) {
   let stepsDone = 0;
   let lastProgress = null;
+  const state = {};
 
   while (stepsDone < maxSteps) {
-    const step = await waitForStep(page, lastProgress, 20000, log);
+    const step = await waitForStep(page, lastProgress, 20000, log, state);
 
     if (!step) {
+      if (state.automation) {
+        // Banner reads e.g. "Executing Step 8 of 27 Next Input Required On Step 9".
+        // It passes only if it said completed, reached its last step, or said no
+        // more input was needed; anything else stopped partway.
+        const said = state.banner || "";
+        const at = said.match(/step\s+(\d+)\s+of\s+(\d+)/i);
+        const finished =
+          /flow completed/i.test(said) || (at && +at[1] >= +at[2]) || /no input required/i.test(said);
+        if (finished && !/fail|unable|error|could ?n[o']t/i.test(said)) {
+          log("PASSED", `The automated flow ran to the end (last status: "${said.slice(0, 120)}").`);
+          return true;
+        }
+        await describeStep(page, log, `${stepsDone}_automation`, screenshotName);
+        log("FAILED", `The automated flow stopped partway; its last status was "${said.slice(0, 160)}" and no step appeared after it.`);
+        return false;
+      }
       if (stepsDone === 0) {
         await describeStep(page, log, "0_not_started", screenshotName);
         log("FAILED", "Flow did not start: no step tooltip appeared.");
@@ -369,28 +454,40 @@ export async function runFlow(
     log("INFO", `Step ${stepsDone} tooltip text: "${step.text}"`);
 
     const action = stepActions.find((a) => a.title.test(step.title));
+    let acted = false;
     if (action) {
+      let result;
       try {
-        await action.run(page, step.title, log);
+        result = await action.run(page, step.title, log, step);
       } catch (err) {
         await describeStep(page, log, stepsDone, screenshotName);
         log("FAILED", `Step ${stepsDone}: ${err.message}`);
         return false;
       }
-      const description =
-        typeof action.description === "function" ? action.description(step.title) : action.description;
-      log("PASSED", `Step ${stepsDone}: ${description}.`);
-    } else if (step.hasNext) {
+      if (result !== USE_NEXT) {
+        const description =
+          typeof result === "string"
+            ? result
+            : typeof action.description === "function"
+              ? action.description(step.title)
+              : action.description;
+        log("PASSED", `Step ${stepsDone}: ${description}.`);
+        if (result === STOP_FLOW) return true;
+        acted = true;
+      }
+    }
+    if (!acted) {
+      if (!step.hasNext) {
+        await describeStep(page, log, stepsDone, screenshotName);
+        log("FAILED", `Step ${stepsDone} waits for an action on the page and no action is defined for it.`);
+        return false;
+      }
       await clickNext(page, !!lastProgress);
       log("PASSED", `Step ${stepsDone}: clicked Next.`);
-    } else {
-      await describeStep(page, log, stepsDone, screenshotName);
-      log("FAILED", `Step ${stepsDone} waits for an action on the page and no action is defined for it.`);
-      return false;
     }
 
-    let moved = await waitForStepChange(page, step, !!lastProgress, action ? 4000 : 10000);
-    if (!moved && action && step.hasNext) {
+    let moved = await waitForStepChange(page, step, !!lastProgress, acted ? 4000 : 10000);
+    if (!moved && acted && step.hasNext) {
       // The click was done but the flow still waits on its Next button
       await clickNext(page, !!lastProgress).catch(() => {});
       log("PASSED", `Step ${stepsDone}: clicked Next.`);
@@ -475,47 +572,173 @@ async function clickNearestToTooltip(page, locators) {
   await target.click({ timeout: 5000 }).catch(() => target.click({ force: true, timeout: 5000 }));
 }
 
+// Clicks the Coupa button, link or text named in a step title. "Click Create to
+// begin a new report…" names "Create" and then explains it, so it tries the
+// label and then shorter and shorter word prefixes. The target can still be
+// loading when the tooltip appears, so it retries until timeoutMs.
+export async function clickNamedElement(page, stepTitle, timeoutMs = 15000) {
+  const words = labelFromStepTitle(stepTitle).split(/\s+/);
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = "";
+  do {
+    for (let n = words.length; n >= 1; n--) {
+      const label = words.slice(0, n).join(" ").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const exact = new RegExp(`^\\s*${label}\\s*$`, "i");
+      try {
+        return await clickNearestToTooltip(
+          page,
+          page.frames().flatMap((f) => [
+            f.getByRole("button", { name: exact }),
+            f.getByRole("link", { name: exact }),
+            f.getByText(exact),
+          ])
+        );
+      } catch (e) {
+        lastErr = e.message.split("\n")[0];
+      }
+    }
+    await page.waitForTimeout(1000);
+  } while (Date.now() < deadline);
+  throw new Error(`No visible button or link named in "${stepTitle}". Last error: ${lastErr}`);
+}
+
 export const clickQuotedButton = {
   title: /^\s*click\b/i,
   description: (stepTitle) => `clicked the button named in "${labelFromStepTitle(stepTitle)}"`,
-  // "Click Create to begin a new report…" names the "Create" button and then
-  // explains it, so try the label and then shorter and shorter word prefixes.
-  run: async (page, stepTitle) => {
-    const words = labelFromStepTitle(stepTitle).split(/\s+/);
-    // The target can still be loading when the tooltip appears, so retry for a while.
-    const deadline = Date.now() + 15000;
-    let lastErr = "";
-    do {
-      for (let n = words.length; n >= 1; n--) {
-        const label = words.slice(0, n).join(" ").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const exact = new RegExp(`^\\s*${label}\\s*$`, "i");
-        try {
-          return await clickNearestToTooltip(
-            page,
-            page.frames().flatMap((f) => [
-              f.getByRole("button", { name: exact }),
-              f.getByRole("link", { name: exact }),
-              f.getByText(exact),
-            ])
-          );
-        } catch (e) {
-          lastErr = e.message.split("\n")[0];
+  run: (page, stepTitle) => clickNamedElement(page, stepTitle),
+};
+
+// Finds the page element the step tooltip's arrow points at and tags it with
+// data-wfx-target. Whatfix doesn't mark the target itself, but the arrow tip
+// (.wfx-guidance-arrow-circle) sits on the tooltip edge facing it, so probe
+// outward from that edge for the first non-Whatfix element.
+async function tagTooltipTarget(page) {
+  return page
+    .evaluate(() => {
+      document.querySelectorAll("[data-wfx-target]").forEach((el) => el.removeAttribute("data-wfx-target"));
+      const box = document.querySelector('[data-wfx-step="box"]');
+      const tip = box?.querySelector(".wfx-guidance-arrow-circle") || box?.querySelector('[class*="arrow"]');
+      if (!tip) return null;
+      const b = box.getBoundingClientRect();
+      const t = tip.getBoundingClientRect();
+      const x = t.left + t.width / 2;
+      const y = t.top + t.height / 2;
+      const gaps = { up: y - b.top, down: b.bottom - y, left: x - b.left, right: b.right - x };
+      const side = Object.entries(gaps).sort((p, q) => p[1] - q[1])[0][0];
+      const isWhatfix = (el) => !!el.closest('[id^="wfx"], [id^="_wfx"], [data-wfx-element], [class*="wfx-"], [class*="_wf_"]');
+      const CLICKABLE =
+        'button, a, input, select, textarea, label, [role="button"], [role="link"], [role="combobox"], [role="option"], [role="tab"], [role="checkbox"], [role="radio"], [role="menuitem"], [onclick], [contenteditable="true"], [tabindex]';
+      for (let dist = 4; dist <= 80; dist += 4) {
+        const px = side === "left" ? b.left - dist : side === "right" ? b.right + dist : x;
+        const py = side === "up" ? b.top - dist : side === "down" ? b.bottom + dist : y;
+        for (const el of document.elementsFromPoint(px, py)) {
+          if (el === document.body || el === document.documentElement || isWhatfix(el)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width * r.height > innerWidth * innerHeight * 0.4) continue; // page backgrounds and overlays
+          const target = el.closest(CLICKABLE) || el;
+          target.setAttribute("data-wfx-target", "1");
+          return {
+            tag: target.tagName.toLowerCase(),
+            type: (target.type || "").toLowerCase(),
+            editable: target.isContentEditable,
+            placeholder: target.placeholder || target.getAttribute("aria-label") || "",
+            text: (target.innerText || target.value || target.getAttribute("aria-label") || target.placeholder || "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 60),
+          };
         }
       }
-      await page.waitForTimeout(1000);
-    } while (Date.now() < deadline);
-    const frames = page.frames().map((f) => f.url().slice(0, 80)).join(" | ");
-    const creates = await Promise.all(
-      page.frames().map((f) =>
-        f.evaluate(() =>
-          [...document.querySelectorAll("*")]
-            .filter((e) => e.children.length === 0 && /^\s*create\s*$/i.test(e.textContent))
-            .map((e) => { const r = e.getBoundingClientRect(); return `${e.tagName}.${e.className} parent=${e.parentElement.tagName}#${e.parentElement.id}.${e.parentElement.className} at ${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}`; })
-            .join("; ")
-        ).catch(() => "")
-      )
-    );
-    throw new Error(`No visible button or link named in "${stepTitle}". Last error: ${lastErr}. Frames: ${frames}. "Create" elements: ${creates.join(" || ")}`);
+      return null;
+    })
+    .catch(() => null);
+}
+
+// Sample text typed into fields: a catalog item for searches, else plain text
+const SEARCH_TEXT = "laptop";
+const SAMPLE_TEXT = "Automation test";
+
+const isTextField = (info) =>
+  info.editable || info.tag === "textarea" || (info.tag === "input" && /^(|text|search|email|number|tel|url)$/.test(info.type));
+
+// Does what a step asks on the element its tooltip points at: types sample
+// text into a text field, picks the first real option in a dropdown, or clicks.
+// With typeOnly, only a text field is acted on (returns null otherwise).
+async function actOnTooltipTarget(page, stepTitle, { typeOnly = false } = {}) {
+  const info = await tagTooltipTarget(page);
+  if (!info) {
+    if (typeOnly) return null;
+    throw new Error(`Could not find the element the "${stepTitle}" tooltip points at.`);
+  }
+  const label = `${info.tag}${info.text ? ` "${info.text}"` : ""}`;
+  if (COMMIT_WORDS.test(info.text)) return STOP_FLOW;
+  const target = page.locator("[data-wfx-target]").first();
+  if (typeOnly && !isTextField(info)) {
+    // e.g. a "What do you need?" button that opens the real search box: click
+    // it, then type into whatever field took focus
+    if (!/^(button|a|div|span)$/.test(info.tag)) return null;
+    await highlight(page, target);
+    await target.click({ timeout: 5000 }).catch(() => target.click({ force: true, timeout: 5000 }));
+    await page.waitForTimeout(1500);
+    const focusedIsText = await page.evaluate(() => {
+      const el = document.activeElement;
+      return !!el && (el.isContentEditable || el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && /^(|text|search)$/.test(el.type)));
+    });
+    if (!focusedIsText) return `clicked the element the tooltip points at (${label})`;
+    await page.keyboard.type(SEARCH_TEXT, { delay: 50 });
+    await page.waitForTimeout(2000);
+    return `clicked ${label} and typed "${SEARCH_TEXT}" into the field it opened`;
+  }
+  await highlight(page, target);
+  if (isTextField(info)) {
+    const searchy = info.type === "search" || /search|item|product/i.test(`${stepTitle} ${info.placeholder}`);
+    const text = searchy ? SEARCH_TEXT : SAMPLE_TEXT;
+    await target.click({ timeout: 5000 }).catch(() => target.click({ force: true, timeout: 5000 })).catch(() => {});
+    await target.fill(text, { timeout: 5000 }).catch(() => target.pressSequentially(text, { delay: 50, timeout: 5000 }));
+    // Search boxes show results as you type; elsewhere Tab commits the value
+    if (searchy) await page.waitForTimeout(2000);
+    else await target.press("Tab").catch(() => {});
+    return `typed "${text}" into the field the tooltip points at (${label})`;
+  }
+  if (info.tag === "select") {
+    await target.selectOption({ index: 1 }, { timeout: 5000 });
+    return `picked the first option in the dropdown the tooltip points at (${label})`;
+  }
+  await target.click({ timeout: 5000 }).catch(() => target.click({ force: true, timeout: 5000 }));
+  return `clicked the element the tooltip points at (${label})`;
+}
+
+const CLICK_VERB = /^\s*(click|select|choose|press|tap|open|go to|navigate|check|tick)\b/i;
+// Only clear typing instructions; a title like "Search Bar" is a label, not a verb
+const TYPE_VERB = /(^\s*(enter|type|fill( in)?|provide|input|write|specify|search for)\b)|\b(and|then) (type|enter)\b/i;
+
+// One generic action for any step, for flows with no flow-specific code:
+// - a "Click X" step clicks the element named X (or for other verbs, a quoted
+//   name: "Select 'Service'"), else the element the tooltip points at
+// - an "Enter/Type X" step types sample text into the field it points at
+// - a step with a Next button and nothing nameable to click uses Next
+// - any other step acts on the element the tooltip points at
+// Put stopBeforeCommit before it so commit steps are never clicked.
+export const autoStep = {
+  title: /[\s\S]*/,
+  description: (stepTitle) => `stopped before "${stepTitle}" because it would change records in Coupa`,
+  run: async (page, stepTitle, log, step) => {
+    const nameable = /^\s*click\b/i.test(stepTitle) || (CLICK_VERB.test(stepTitle) && /'[^']+'/.test(stepTitle));
+    if (nameable && !TYPE_VERB.test(stepTitle)) {
+      try {
+        await clickNamedElement(page, stepTitle, step?.hasNext ? 5000 : 10000);
+        return `clicked the element named in "${labelFromStepTitle(stepTitle)}"`;
+      } catch {
+        log?.("INFO", `Nothing on the page is named "${labelFromStepTitle(stepTitle)}".`);
+      }
+    }
+    if (TYPE_VERB.test(stepTitle)) {
+      // Typing steps often still show Next; the runner presses it afterwards
+      const typed = await actOnTooltipTarget(page, stepTitle, { typeOnly: !!step?.hasNext });
+      if (typed) return typed;
+    }
+    if (step?.hasNext) return USE_NEXT;
+    return actOnTooltipTarget(page, stepTitle);
   },
 };
 

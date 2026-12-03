@@ -19,7 +19,9 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
+    outputs:
+      summary: ${{ steps.summary.outputs.text }}
     env:
       COUPA_LOGIN_URL: ${{ secrets.COUPA_LOGIN_URL }}
       COUPA_USERNAME: ${{ secrets.COUPA_USERNAME }}
@@ -61,7 +63,7 @@ jobs:
 
       - name: Build the report site
         if: always()
-        run: node scripts/build-report-site.mjs site
+        run: node scripts/build-report-site.mjs site email-summary.txt
 
       - name: Upload the report site
         if: always()
@@ -78,25 +80,38 @@ jobs:
         with:
           path: site/
 
-      - name: Count passed and failed tests
-        id: counts
+      # Hands the short findings summary to the email job
+      - name: Prepare the email summary
+        id: summary
         if: always()
         run: |
-          node -e '
-            const fs = require("fs");
-            let s = {};
-            try { s = JSON.parse(fs.readFileSync("reports/summary.json", "utf8")); } catch {}
-            const all = Object.values(s);
-            const passed = all.filter((t) => t.status === "PASSED").length;
-            fs.appendFileSync(process.env.GITHUB_OUTPUT,
-              `total=${all.length}\npassed=${passed}\nfailed=${all.length - passed}\n`);
-          '
+          [ -s email-summary.txt ] || echo "This run did not produce a test report. The run details link below has the logs." > email-summary.txt
+          { echo "text<<SUMMARY_EOF"; cat email-summary.txt; echo "SUMMARY_EOF"; } >> "$GITHUB_OUTPUT"
 
-      # Sends from abhigyan.nath@whatfix.com using the saved Gmail app password
-      # (MAIL_USERNAME / MAIL_PASSWORD secrets). To switch it off, change the
-      # next line to: if: false. It skips cancelled runs, so stopping a run sends nothing.
+  # Publishes the report site even when tests fail, so failures are visible too
+  publish-report:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      page_url: ${{ steps.deploy.outputs.page_url }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
+  # Runs after the report is live, so the link opens this run's report.
+  # Sends from abhigyan.nath@whatfix.com using the saved Gmail app password
+  # (MAIL_USERNAME / MAIL_PASSWORD secrets). To switch it off, change the
+  # "if:" line below to: if: false. It skips cancelled runs, so stopping a run sends nothing.
+  email:
+    needs: [test, publish-report]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Email the result
-        if: ${{ !cancelled() }}
         uses: dawidd6/action-send-mail@v3
         with:
           server_address: smtp.gmail.com
@@ -106,25 +121,13 @@ jobs:
           password: ${{ secrets.MAIL_PASSWORD }}
           from: Abhigyan Nath <abhigyan.nath@whatfix.com>
           to: na_sc@whatfix.com
-          subject: "Coupa Whatfix tests: ${{ steps.counts.outputs.passed }} passed, ${{ steps.counts.outputs.failed }} failed (run ${{ github.run_number }})"
+          subject: Coupa demo environment testing result
+          # If the report could not be published, the link falls back to this run's page
           body: |
-            The Coupa Whatfix test run finished: ${{ steps.counts.outputs.passed }} of ${{ steps.counts.outputs.total }} tests passed, ${{ steps.counts.outputs.failed }} failed.
+            Hi team,
 
-            Full report (opens in a browser):
-            https://noobdev-wfx.github.io/playwright-boilerplate/
+            ${{ needs.test.outputs.summary }}
 
-            Run details and logs:
-            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Full report for this run:
+            ${{ needs.publish-report.result == 'success' && format('{0}?run={1}', needs.publish-report.outputs.page_url, github.run_number) || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           ignore_cert: false
-
-  # Publishes the report site even when tests fail, so failures are visible too
-  publish-report:
-    needs: test
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@v4

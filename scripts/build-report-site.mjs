@@ -24,14 +24,17 @@ for (const name of Object.keys(summary)) {
   why[name] = unesc(first.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").replace(/^Test case failed with error:\s*/, "").trim().slice(0, 220);
 }
 for (const f of fs.readdirSync(SRC)) if (f.endsWith(".png")) fs.copyFileSync(`${SRC}/${f}`, `${OUT}/${f}`);
-const groups = { Beacons: [], Flows: [], Popups: [] };
-for (const [n, v] of Object.entries(summary)) groups[n.startsWith("Beacon") ? "Beacons" : n.startsWith("Write_Request") ? "Popups" : "Flows"].push([n, v]);
+const groups = { Beacons: [], Flows: [], "Self Help flows": [], Popups: [] };
+const groupOf = (n) =>
+  n.startsWith("Beacon") ? "Beacons" : n.startsWith("Write_Request") ? "Popups" : n.startsWith("SelfHelp") ? "Self Help flows" : "Flows";
+for (const [n, v] of Object.entries(summary)) groups[groupOf(n)].push([n, v]);
 const total = Object.keys(summary).length;
 const passed = Object.values(summary).filter((v) => v.status === "PASSED").length;
 const last = new Date(Math.max(...Object.values(summary).map((v) => Date.parse(v.finishedAt))));
 const when = last.toLocaleString("en-GB", { timeZone: "UTC", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) + " UTC";
 let rows = "";
 for (const [g, items] of Object.entries(groups)) {
+  if (!items.length) continue;
   rows += `<tr class="grp"><th colspan="3" scope="colgroup">${g}</th></tr>`;
   for (const [n, v] of items.sort()) {
     const ok = v.status === "PASSED";
@@ -81,3 +84,32 @@ a { color:var(--link); } a.shot { margin-left:10px; font-size:.85rem; }
 `;
 fs.writeFileSync(`${OUT}/index.html`, page);
 console.log(`Report site: ${OUT} (${passed}/${total} passed, ${when})`);
+
+// Optional second argument: write a short plain-text summary for the result
+// email. It is worded neutrally (no "failed"); the workflow adds the report link.
+const summaryFile = process.argv[3];
+if (summaryFile) {
+  const label = (n) => n.replace(/_/g, " ");
+  const neutral = (s) => s.replace(/\bfail(ed|ure|s)?\b/gi, "did not complete");
+  const short = (s) => {
+    const stop = s.match(/stopped partway; its last status was "Flow In Progress Executing Step (\d+) of (\d+)/);
+    if (stop) return `Stopped at step ${stop[1]} of ${stop[2]}.`;
+    const t = neutral(s.split(" Call log:")[0]).trim(); return t.length > 140 ? t.slice(0, 137) + "..." : t; };
+  const attention = Object.entries(summary).filter(([, v]) => v.status !== "PASSED").sort(([a], [b]) => a.localeCompare(b));
+  const lines = [
+    `Whatfix content check on the Coupa demo environment, run on ${when}.`,
+    "",
+    `${passed} of ${total} checks completed as expected.`,
+  ];
+  for (const [g, items] of Object.entries(groups)) {
+    if (items.length) lines.push(`- ${g}: ${items.filter(([, v]) => v.status === "PASSED").length} of ${items.length}`);
+  }
+  if (attention.length) {
+    const MAX = 10;
+    lines.push("", "Needs a look:");
+    for (const [n] of attention.slice(0, MAX)) lines.push(`- ${label(n)}${why[n] ? `: ${short(why[n])}` : ""}`);
+    if (attention.length > MAX) lines.push(`- and ${attention.length - MAX} more, listed in the report`);
+  }
+  fs.writeFileSync(path.resolve(summaryFile), lines.join("\n") + "\n");
+  console.log(`Email summary: ${path.resolve(summaryFile)}`);
+}

@@ -1,7 +1,6 @@
 import launchBrowserWithExtension from "../../utils/browser.js";
 import createLogger from "../../utils/logger.js";
 import renameVideoFile from "../../utils/videoHelper.js";
-import highlight from "../../utils/highlight.js";
 import createHtmlReporter from "../../utils/htmlReporter.js";
 import {
   coupaUrl,
@@ -14,19 +13,13 @@ import {
   catalogSearchSteps,
   commodityDropdownSteps,
 } from "../../utils/whatfix.js";
+import { openFlowFromSelfHelp } from "../../utils/selfHelp.js";
 
 // Home > Self Help widget > search flow by name > open it > run it end to end
 // Run one flow only with: node tests/Flows/FlowsById.js <part of case name>
 //   e.g. node tests/Flows/FlowsById.js expense
 
 const homepageUrl = coupaUrl("/user/home");
-
-const SELF_HELP_BUTTON =
-  'div._wf_fab_expand_container[role="button"], [aria-label="Open Assistant"], [aria-label*="self help" i], [class*="_wf_fab"]';
-const SELF_HELP_SEARCH =
-  'textarea#_wf_explorer-search, input#_wf_explorer-search, [class*="_wf_"] input[type="search"], [class*="_wf_"] textarea, [class*="_wf_"] input[placeholder*="search" i]';
-const CONTENT_CARD = '[data-testid^="content-card-box"]';
-const CONTENT_CARD_TITLE = '[data-testid^="content-card-title"]';
 
 const TEST_CASES = [
   {
@@ -91,97 +84,6 @@ const TEST_CASES = [
     ],
   },
 ];
-
-// First visible element for a selector, in the page or any frame
-async function findVisible(page, selector, timeout = 15000) {
-  const start = Date.now();
-  while (Date.now() - start < timeout) {
-    for (const frame of page.frames()) {
-      const locator = frame.locator(selector);
-      const count = await locator.count().catch(() => 0);
-      for (let i = 0; i < count; i++) {
-        if (await locator.nth(i).isVisible().catch(() => false)) return locator.nth(i);
-      }
-    }
-    await page.waitForTimeout(500);
-  }
-  return null;
-}
-
-// Lists Whatfix Self Help elements on screen, for the log when something is missing
-async function selfHelpInventory(page) {
-  const items = [];
-  for (const frame of page.frames()) {
-    const found = await frame
-      .evaluate(() =>
-        [...document.querySelectorAll('[class*="_wf_"], [id^="_wf_"], [data-testid]')]
-          .filter((el) => el.getBoundingClientRect().width)
-          .slice(0, 25)
-          .map((el) => `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${el.dataset.testid ? `[data-testid=${el.dataset.testid}]` : ""} ${(el.getAttribute("aria-label") || "").slice(0, 30)}`)
-      )
-      .catch(() => []);
-    items.push(...found);
-  }
-  return items.join(" | ") || "none";
-}
-
-async function openFlowFromSelfHelp(page, flowName, log) {
-  const selfHelpBtn = await findVisible(page, SELF_HELP_BUTTON);
-  if (!selfHelpBtn) {
-    log("INFO", `Whatfix elements on screen: ${await selfHelpInventory(page)}`);
-    throw new Error("Self Help button not found.");
-  }
-  await highlight(page, selfHelpBtn);
-  await selfHelpBtn.click();
-  log("PASSED", "Opened the Self Help widget.");
-  await page.waitForTimeout(2000);
-
-  const search = await findVisible(page, SELF_HELP_SEARCH);
-  if (!search) {
-    log("INFO", `Whatfix elements on screen: ${await selfHelpInventory(page)}`);
-    throw new Error("Self Help search box not found.");
-  }
-  await search.click();
-  await search.fill("");
-  await search.type(flowName, { delay: 50 });
-  log("PASSED", `Typed "${flowName}" into the Self Help search.`);
-  await page.waitForTimeout(3000);
-
-  // Pick the card whose title matches the flow name
-  const wanted = flowName.toLowerCase().replace(/[?]/g, "").trim();
-  let lastListed = "";
-  const start = Date.now();
-  while (Date.now() - start < 15000) {
-    for (const frame of page.frames()) {
-      const cards = frame.locator(CONTENT_CARD);
-      const count = await cards.count().catch(() => 0);
-      const titles = [];
-      for (let i = 0; i < count; i++) {
-        const card = cards.nth(i);
-        if (!(await card.isVisible().catch(() => false))) continue;
-        const title = ((await card.locator(CONTENT_CARD_TITLE).first().innerText().catch(() => "")) || (await card.innerText())).trim();
-        titles.push(title);
-        if (title.toLowerCase().replace(/[?]/g, "").trim() === wanted) {
-          await highlight(page, card);
-          await card.click();
-          log("PASSED", `Clicked Self Help result "${title}".`);
-          return;
-        }
-      }
-      const listed = titles.map((t) => `"${t}"`).join(", ");
-      if (titles.length && listed !== lastListed) {
-        log("INFO", `Self Help results: ${listed}`);
-        lastListed = listed;
-      }
-    }
-    // The results list can be longer than what's rendered; scroll it to load more
-    await page.mouse.move(960, 600);
-    await page.mouse.wheel(0, 1500);
-    await page.waitForTimeout(1000);
-  }
-  await page.screenshot({ path: `reports/${flowName.replace(/\W+/g, "_")}_selfhelp.png` }).catch(() => {});
-  throw new Error(`"${flowName}" not found in Self Help results.`);
-}
 
 async function runCase({ name, flowId, flowName, stepActions }) {
   const logger = createLogger(name);

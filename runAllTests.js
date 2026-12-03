@@ -11,6 +11,7 @@ const testFiles = [
   // Flows
   `${flowsImport}/WelcomeTourFlow.js`,
   `${flowsImport}/FlowsById.js`,
+  `${flowsImport}/SelfHelpFlows.js`, // first 20 flows listed in Self Help
   // Popups
   `${popupImport}/WriteRequestPopup.js`,
 ];

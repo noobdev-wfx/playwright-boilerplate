@@ -11,6 +11,7 @@
     "flow": "node tests/Flows/WelcomeTourFlow.js",
     "writeRequest": "node tests/Popup/WriteRequestPopup.js",
     "flowsById": "node tests/Flows/FlowsById.js",
+    "selfHelpFlows": "node tests/Flows/SelfHelpFlows.js",
     "beacons": "node tests/Beacons/Beacons.js"
   },
   "keywords": [],
