@@ -119,7 +119,7 @@ jobs:
           secure: true
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
-          from: Abhigyan Nath <abhigyan.nath@whatfix.com>
+          from: Monthly Coupa Content Testing <abhigyan.nath@whatfix.com>
           to: na_sc@whatfix.com
           subject: Coupa demo environment testing result
           # If the report could not be published, the link falls back to this run's page
